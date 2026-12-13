@@ -17,7 +17,6 @@ package fr.neatmonster.nocheatplus.checks.net.transaction;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -63,6 +62,11 @@ public final class TransactionChannel implements IData, IDataOnJoin, IDataOnLeav
     public static final int PING_MASK = 0xC0DE0000;
 
     private static final int MAX_PENDING = 300;
+    /**
+     * Queued tasks for one player. Past this the client is not answering, so the
+     * channel is flushed instead of growing without bound.
+     */
+    private static final int MAX_TASKS = 5000;
 
     /**
      * Writes one ping. Installed by the ProtocolLib hook so this class does not
@@ -79,6 +83,7 @@ public final class TransactionChannel implements IData, IDataOnJoin, IDataOnLeav
     private static volatile Sender sender;
     private static volatile boolean usePing;
     private static boolean warned;
+    private static volatile boolean warnedOverflow;
 
     private final Object lock = new Object();
     private final ArrayDeque<Pending> pending = new ArrayDeque<Pending>();
@@ -204,7 +209,11 @@ public final class TransactionChannel implements IData, IDataOnJoin, IDataOnLeav
             return;
         }
         boolean now = false;
+        List<Runnable> due = null;
         synchronized (lock) {
+            if (tasks.size() >= MAX_TASKS) {
+                due = flush();
+            }
             if (lastReceived >= sequence) {
                 now = true;
             }
@@ -212,6 +221,7 @@ public final class TransactionChannel implements IData, IDataOnJoin, IDataOnLeav
                 insert(sequence, runnable);
             }
         }
+        runAll(due);
         if (now) {
             try {
                 runnable.run();
@@ -303,26 +313,59 @@ public final class TransactionChannel implements IData, IDataOnJoin, IDataOnLeav
     }
 
     /**
-     * Tasks are ordered by sequence. Skip the one id past the latest reply and
-     * stop once the rest are further ahead than that.
+     * Tasks are ordered by sequence. Everything up to the latest reply is due;
+     * the one id past it (and anything further ahead) stays queued.
+     * <p>
+     * Because the list is sorted, the due tasks always form a prefix. They are
+     * removed with a single {@code subList(0, n).clear()}: removing them one by
+     * one from the front of the ArrayList shifted the whole array each time,
+     * which is quadratic and stalled the server thread for seconds under the
+     * lock once a non-answering client had piled up a large list.
      */
     private List<Runnable> drain(int sequence) {
-        List<Runnable> ready = null;
-        Iterator<Task> iterator = tasks.iterator();
-        while (iterator.hasNext()) {
-            Task task = iterator.next();
-            if (sequence + 1 < task.sequence) {
-                break;
-            }
-            if (sequence == task.sequence - 1) {
-                continue;
-            }
-            if (ready == null) {
-                ready = new ArrayList<Runnable>();
-            }
-            ready.add(task.runnable);
-            iterator.remove();
+        int size = tasks.size();
+        int count = 0;
+        while (count < size && tasks.get(count).sequence <= sequence) {
+            count++;
         }
+        if (count == 0) {
+            return null;
+        }
+        List<Runnable> ready = new ArrayList<Runnable>(count);
+        for (int index = 0; index < count; index++) {
+            ready.add(tasks.get(index).runnable);
+        }
+        if (count == size) {
+            tasks.clear();
+        }
+        else {
+            tasks.subList(0, count).clear();
+        }
+        return ready;
+    }
+
+    /**
+     * The client stopped answering and the task list hit {@link #MAX_TASKS}.
+     * Count every ping sent so far as answered and hand back all queued tasks,
+     * like the {@link #MAX_PENDING} drop in {@link #send(Player)} does. Caller
+     * holds the lock and runs the result after releasing it.
+     */
+    private List<Runnable> flush() {
+        if (!warnedOverflow) {
+            warnedOverflow = true;
+            StaticLog.logWarning("[NoCheatPlus] Transaction task queue overflow (" + tasks.size()
+                    + " tasks, client not answering), flushing the channel. Further occurrences are not logged.");
+        }
+        pending.clear();
+        outstanding.clear();
+        if (lastSent > lastReceived) {
+            lastReceived = lastSent;
+        }
+        List<Runnable> ready = new ArrayList<Runnable>(tasks.size());
+        for (int index = 0; index < tasks.size(); index++) {
+            ready.add(tasks.get(index).runnable);
+        }
+        tasks.clear();
         return ready;
     }
 
